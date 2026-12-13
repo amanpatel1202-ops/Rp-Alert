@@ -1,16 +1,12 @@
 import os
+import re
 import json
-import requests
-from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
+from playwright.sync_api import sync_playwright
 
 FORUM_URL = "https://gta5grand.com/forum/forums/178/"
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 HISTORY_FILE = "seen.json"
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; EN2ComplaintMonitor/1.0)"
-}
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -23,57 +19,101 @@ def save_history(ids):
         json.dump(ids, f, indent=2)
 
 def get_complaints():
-    response = requests.get(
-        FORUM_URL,
-        headers=HEADERS,
-        timeout=30
-    )
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    complaints = []
-
-    for item in soup.select(".structItem--thread"):
-        link = item.select_one(
-            ".structItem-title a[href*='/threads/']"
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(
+            viewport={"width": 1366, "height": 768}
         )
 
-        if not link:
-            continue
+        try:
+            response = page.goto(
+                FORUM_URL,
+                wait_until="domcontentloaded",
+                timeout=60000
+            )
 
-        url = urljoin(FORUM_URL, link.get("href", ""))
-        title = link.get_text(" ", strip=True)
+            page.wait_for_timeout(4000)
 
-        if not title or "/threads/" not in url:
-            continue
+            status = response.status if response else "unknown"
 
-        thread_id = url.split("/threads/")[-1].split("/")[0].split(".")[0]
+            if response and response.status >= 400:
+                raise RuntimeError(
+                    f"Forum returned HTTP {status}"
+                )
 
-        author_element = item.select_one(
-            ".structItem-minor a.username"
-        )
-        author = (
-            author_element.get_text(strip=True)
-            if author_element else "Unknown"
-        )
+            threads = page.locator(".structItem--thread")
+            count = threads.count()
 
-        complaints.append({
-            "id": thread_id,
-            "title": title,
-            "author": author,
-            "url": url
-        })
+            if count == 0:
+                title = page.title()
+                body = page.locator("body").inner_text()[:500]
+                raise RuntimeError(
+                    f"No threads found. Page title: {title}. "
+                    f"Page text: {body}"
+                )
 
-    if not complaints:
-        raise RuntimeError(
-            "No complaint threads found. Forum layout may have changed."
-        )
+            complaints = []
 
-    return complaints
+            for i in range(count):
+                item = threads.nth(i)
+
+                link = item.locator(
+                    ".structItem-title a[href*='/threads/']"
+                ).first
+
+                if link.count() == 0:
+                    continue
+
+                href = link.get_attribute("href")
+                if not href:
+                    continue
+
+                url = urljoin(FORUM_URL, href)
+                title_text = link.inner_text().strip()
+
+                path = urlparse(url).path
+                match = re.search(
+                    r"/threads/.*?[./](\d+)(?:/|$)",
+                    path
+                )
+
+                thread_id = (
+                    match.group(1)
+                    if match else path.rstrip("/")
+                )
+
+                author_element = item.locator(
+                    ".structItem-minor a.username"
+                ).first
+
+                author = (
+                    author_element.inner_text().strip()
+                    if author_element.count()
+                    else "Unknown"
+                )
+
+                complaints.append({
+                    "id": thread_id,
+                    "title": title_text,
+                    "author": author,
+                    "url": url
+                })
+
+            if not complaints:
+                raise RuntimeError(
+                    "Thread containers found, but no valid links."
+                )
+
+            return complaints
+
+        finally:
+            browser.close()
 
 def send_discord(complaint):
     if not WEBHOOK_URL:
-        raise RuntimeError("Discord webhook secret is missing!")
+        raise RuntimeError("Discord webhook secret missing")
+
+    import requests
 
     payload = {
         "embeds": [{
@@ -89,12 +129,12 @@ def send_discord(complaint):
         }]
     }
 
-    response = requests.post(
+    r = requests.post(
         WEBHOOK_URL,
         json=payload,
         timeout=20
     )
-    response.raise_for_status()
+    r.raise_for_status()
 
 def main():
     complaints = get_complaints()
@@ -102,25 +142,25 @@ def main():
 
     previous_ids = load_history()
 
-    # First run: save existing complaints without alerts.
     if previous_ids is None:
         save_history(current_ids)
-        print(f"Initial setup complete. Saved {len(current_ids)} existing complaints.")
+        print(f"Initial baseline saved: {len(current_ids)} complaints")
         return
 
     previous_set = set(previous_ids)
+
     new_complaints = [
         c for c in complaints
         if c["id"] not in previous_set
     ]
 
-    # Send alerts for newly detected threads.
     for complaint in reversed(new_complaints):
         send_discord(complaint)
         print(f"Alert sent: {complaint['title']}")
 
-    save_history(current_ids)
-    print(f"Check complete. New complaints: {len(new_complaints)}")
+    save_history(list(dict.fromkeys(previous_ids + current_ids)))
+
+    print(f"Monitoring complete. New complaints: {len(new_complaints)}")
 
 if __name__ == "__main__":
     main()
